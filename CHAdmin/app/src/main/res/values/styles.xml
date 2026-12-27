@@ -17,4 +17,15 @@
         <item name="android:focusable">true</item>
     </style>
 
+    <!-- Profile screen: rounded, light-filled read-only fields -->
+    <style name="ProfileField" parent="Widget.Material3.TextInputLayout.OutlinedBox">
+        <item name="boxCornerRadiusTopStart">10dp</item>
+        <item name="boxCornerRadiusTopEnd">10dp</item>
+        <item name="boxCornerRadiusBottomStart">10dp</item>
+        <item name="boxCornerRadiusBottomEnd">10dp</item>
+        <item name="boxBackgroundColor">#F7F8FA</item>
+        <item name="boxStrokeColor">#D9DDE5</item>
+        <item name="boxStrokeWidth">1dp</item>
+    </style>
+
 </resources>

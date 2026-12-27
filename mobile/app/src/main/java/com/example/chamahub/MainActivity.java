@@ -45,6 +45,8 @@ public class MainActivity extends AppCompatActivity {
                 selectedFragment = new LoansFragment();
             }else if(itemId == R.id.nav_members){
                 selectedFragment = new MembersFragment();
+            }else if(itemId == R.id.nav_profile){
+                selectedFragment = new ProfileFragment();
             }else {
                 return false;
             }

@@ -1,5 +1,7 @@
+from django.utils import timezone
 from django.utils.dateparse import parse_date
 from rest_framework import filters, viewsets
+from rest_framework.decorators import action
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -57,4 +59,32 @@ class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
             qs = qs.filter(created_at__date__lte=date_to)
 
         return qs
+
+    @action(detail=False, methods=["get"])
+    def stats(self, request):
+        """GET /api/access/audit-logs/stats/ - numbers for the banners."""
+        # order_by() clears the ordering, which would otherwise break distinct()
+        logs = self.get_queryset().order_by()
+
+        employees = (
+            logs.exclude(actor_email__isnull=True)
+            .exclude(actor_email="")
+            .values("actor_email")
+            .distinct()
+            .count()
+        )
+        # counts chamas by actions whose name contains "chama"
+        chamas = (
+            logs.filter(action__icontains="chama")
+            .values("target_id")
+            .distinct()
+            .count()
+        )
+
+        return Response({
+            "total_actions": logs.count(),
+            "employees": employees,
+            "chamas": chamas,
+            "today": logs.filter(created_at__date=timezone.localdate()).count(),
+        })
     

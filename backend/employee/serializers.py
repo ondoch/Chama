@@ -21,6 +21,7 @@ User = get_user_model()
 
 NATIONAL_ID_RE = re.compile(r"^\d{7,8}$")
 PHONE_RE = re.compile(r"^(?:\+?254|0)([17]\d{8})$")
+EMPLOYEE_ID_RE = re.compile(r"^EMP-[A-Z0-9]{6}$")
 
 
 def normalize_phone(value):
@@ -63,6 +64,11 @@ class EmployeeSerializer(serializers.ModelSerializer):
         required=False,
     )
 
+    chamas_managed_count = serializers.SerializerMethodField()
+
+    # sent by the form on create; checked in validate()
+    employee_ID = serializers.CharField(max_length=20, required=False)
+
     class Meta:
         model = Employee
         fields = [
@@ -79,8 +85,16 @@ class EmployeeSerializer(serializers.ModelSerializer):
             "must_change_password",
             "roles",
             "permissions",
+            "chamas_managed_count",
         ]
-        read_only_fields = ["id", "employee_ID"]
+        read_only_fields = ["id"]
+
+    def get_chamas_managed_count(self, instance):
+        # annotated by the viewset; counted here after a create
+        count = getattr(instance, "chamas_managed_count", None)
+        if count is None:
+            count = instance.assignments.filter(unassigned_at__isnull=True).count()
+        return count
 
     # ---------- field validation ----------
 
@@ -105,7 +119,20 @@ class EmployeeSerializer(serializers.ModelSerializer):
         return value
 
     def validate(self, attrs):
-        """Stop callers granting access they don't hold themselves."""
+        """Check the employee number, and who may grant which access."""
+        if self.instance is None:
+            number = attrs.get("employee_ID", "")
+            if not EMPLOYEE_ID_RE.match(number):
+                raise serializers.ValidationError(
+                    {"employee_ID": "Press Generate to create an employee number."}
+                )
+            if Employee.objects.filter(employee_ID=number).exists():
+                raise serializers.ValidationError(
+                    {"employee_ID": "That number is taken. Please generate another."}
+                )
+        else:
+            attrs.pop("employee_ID", None)  # never changes after creation
+
         request = self.context.get("request")
         if not (request and request.user.is_authenticated):
             return attrs
@@ -247,3 +274,4 @@ class SelfProfileSerializer(serializers.ModelSerializer):
         model = User
         fields = ["first_name", "last_name", "email"]
         read_only_fields = ["email"]  # email is the login; changing it needs its own flow
+        

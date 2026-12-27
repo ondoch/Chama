@@ -11,4 +11,9 @@
     <color name="nav_background">#FFFFFF</color>
     <color name="nav_indicator">#E5EDFF</color>
     <color name="up_trajectory">#178236</color>
+    <color name="purple">#5B3FE8</color>
+    <color name="purple_tint">#EEEAFD</color>
+    <color name="green">#2ECC71</color>
+    <color name="green_tint">#E6F8EE</color>
+    <color name="red">#DC2626</color>
 </resources>

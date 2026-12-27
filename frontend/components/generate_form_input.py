@@ -1,6 +1,5 @@
-from PyQt5.QtWidgets import(
+from PyQt5.QtWidgets import (
     QFrame,
-    QLineEdit,
     QHBoxLayout,
     QPushButton,
     QLabel)
@@ -9,11 +8,15 @@ from PyQt5.QtCore import Qt, QSize
 import random
 import string
 
+
 class GenerateFormInput(QFrame):
-    def __init__(self, icon_path, placeholder):
+    def __init__(self, icon_path, placeholder, kind="chama"):
         super().__init__()
+        if kind not in ("chama", "employee"):
+            raise ValueError("kind must be 'chama' or 'employee'")
         self.icon_path = icon_path
         self.placeholder = placeholder
+        self.kind = kind
         self.value = ""
         self._has_error = False
         self.initUI()
@@ -22,7 +25,7 @@ class GenerateFormInput(QFrame):
     def initUI(self):
         main_layout = QHBoxLayout()
         main_layout.setContentsMargins(0, 0, 0, 0)
-        frame_layout = QHBoxLayout ()
+        frame_layout = QHBoxLayout()
         frame_layout.setContentsMargins(0, 0, 0, 0)
 
         icon = QLabel("Icon")
@@ -41,9 +44,14 @@ class GenerateFormInput(QFrame):
         self.generate_btn = QPushButton()
         self.generate_btn.setObjectName("generate_btn")
         self.generate_btn.setIcon(QIcon("resources/generate.svg"))
-        self.generate_btn.setIconSize(QSize(18,18))
+        self.generate_btn.setIconSize(QSize(18, 18))
         self.generate_btn.setCursor(Qt.PointingHandCursor)
-        self.generate_btn.clicked.connect(self.generateRegNumber)
+
+        # pick the generator that matches the form this input is on
+        if self.kind == "employee":
+            self.generate_btn.clicked.connect(self.generateEmpRegNumber)
+        else:
+            self.generate_btn.clicked.connect(self.generateChmRegNumber)
 
         frame_layout.addWidget(icon)
         frame_layout.addWidget(separator)
@@ -56,7 +64,7 @@ class GenerateFormInput(QFrame):
         self.setFixedHeight(40)
 
     def setStylesheet(self):
-        border_color = "#E53935" if getattr(self, "_has_error", False) else "#D8DBDE"
+        border_color = "#E53935" if self._has_error else "#D8DBDE"
         self.setStyleSheet(f"""
             QFrame{{
                 border: 1px solid {border_color};
@@ -83,18 +91,18 @@ class GenerateFormInput(QFrame):
             }}
         """)
 
-    def generateRegNumber(self):
-        initial = "CHM-"
+    def generateChmRegNumber(self):
+        self._generate("CHM-")
+
+    def generateEmpRegNumber(self):
+        self._generate("EMP-")
+
+    def _generate(self, initial):
         suffix = ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
-        self.value = initial + suffix
-        self.label.setText(self.value)
-        self.generate_btn.setEnabled(False)
-        self.generate_btn.setCursor(Qt.ArrowCursor)
-        self.setError(False)
+        self.setValue(initial + suffix)
 
     def returnValue(self):
-        value = self.label.text()
-        return value
+        return self.label.text()
 
     def isEmpty(self):
         text = self.label.text().strip()

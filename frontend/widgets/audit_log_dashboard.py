@@ -6,6 +6,7 @@ from PyQt5.Qt import (
     QWidget,
     QLabel,
     QDateEdit,
+    QPushButton,
     QHBoxLayout,
     QVBoxLayout,
 )
@@ -24,6 +25,9 @@ from components.style_constants import (
     COLOR_TEXT_MUTED,
     COLOR_TEXT_PRIMARY,
     FONT_FAMILY,
+    COLOR_SIDEBAR_BG,
+    COLOR_SIDEBAR_HOVER,
+    COLOR_SIDEBAR_SELECT,
 )
 
 DATE_DISPLAY_FORMAT = "MMM. d, yyyy"
@@ -32,6 +36,9 @@ MIN_DATE = QDate(2000, 1, 1)
 DEFAULT_PAGE_SIZE = 10     # used only until the table has been measured
 MIN_PAGE_SIZE = 5
 MAX_PAGE_SIZE = 100        # must match max_page_size on AuditLogPagination
+
+STATS_PATH = "/api/access/audit-logs/stats/"
+AUTO_REFRESH_MS = 10000    # pick up new actions every 10 seconds
 
 
 class AuditLogDashboard(QFrame):
@@ -114,6 +121,10 @@ class AuditLogDashboard(QFrame):
         self.search_email = SearchInput("Search...")
         self.start_date = self.make_date_filter()
         self.end_date = self.make_date_filter()
+        self.clear_btn = QPushButton("Clear Filters")
+        self.clear_btn.setObjectName("clear_filters_button")
+        self.clear_btn.setCursor(Qt.PointingHandCursor)
+        self.clear_btn.setFixedHeight(38)
 
         date_filter = QWidget()
         date_filter_layout = QHBoxLayout(date_filter)
@@ -130,6 +141,7 @@ class AuditLogDashboard(QFrame):
 
         search_widget_layout.addWidget(self.search_email, alignment=Qt.AlignLeft)
         search_widget_layout.addWidget(date_filter, alignment=Qt.AlignRight)
+        search_widget_layout.addWidget(self.clear_btn, alignment=Qt.AlignRight)
 
         self.footer = Pagination(page_size=self.page_size, noun="logs")
         self.table = AuditLogTable(on_view=self.show_details)
@@ -166,9 +178,14 @@ class AuditLogDashboard(QFrame):
         self._resize_timer.setInterval(250)
         self._resize_timer.timeout.connect(self.apply_page_size)
 
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setInterval(AUTO_REFRESH_MS)
+        self._refresh_timer.timeout.connect(self.auto_refresh)
+
         self.search_email.textChanged.connect(lambda _text: self._search_timer.start())
         self.start_date.dateChanged.connect(lambda _d: self.reset_and_load())
         self.end_date.dateChanged.connect(lambda _d: self.reset_and_load())
+        self.clear_btn.clicked.connect(self.clear_filters)
         self.footer.page_changed.connect(self.go_to_page)
 
     def showEvent(self, event):
@@ -176,6 +193,14 @@ class AuditLogDashboard(QFrame):
         if not self._loaded:
             self._loaded = True
             QTimer.singleShot(0, lambda: self.apply_page_size(force=True))
+        else:
+            # refresh each time the user comes back to this screen
+            QTimer.singleShot(0, self.auto_refresh)
+        self._refresh_timer.start()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._refresh_timer.stop()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -200,32 +225,68 @@ class AuditLogDashboard(QFrame):
         self.page = page
         self.load_logs()
 
+    def clear_filters(self):
+        # block signals so the three resets cause only one reload
+        widgets = (self.search_email.entry, self.start_date, self.end_date)
+        for widget in widgets:
+            widget.blockSignals(True)
+
+        self.search_email.entry.clear()
+        self.start_date.setDate(MIN_DATE)
+        self.end_date.setDate(MIN_DATE)
+
+        for widget in widgets:
+            widget.blockSignals(False)
+
+        self._search_timer.stop()
+        self.reset_and_load()
+
+    def auto_refresh(self):
+        # don't pile requests on top of one that is still running
+        if not self._workers:
+            self.load_logs(silent=True)
+
     def _date_value(self, edit):
         d = edit.date()
         return None if d == MIN_DATE else d.toString("yyyy-MM-dd")
 
-    def load_logs(self):
+    def load_logs(self, silent=False):
         self._request_id += 1
         rid = self._request_id
 
-        worker = ApiWorker(
-            self.api_client.list_audit_logs,
+        # read the widgets here, on the UI thread
+        params = dict(
             page=self.page,
             page_size=self.page_size,
             search=self.search_email.entry.text().strip(),
             date_from=self._date_value(self.start_date),
             date_to=self._date_value(self.end_date),
         )
+
+        worker = ApiWorker(self._fetch, params)
         worker.success.connect(lambda data, rid=rid: self.on_loaded(rid, data))
-        worker.error.connect(lambda msg, rid=rid: self.on_error(rid, msg))
+        worker.error.connect(lambda msg, rid=rid: self.on_error(rid, msg, silent))
         worker.finished.connect(lambda w=worker: self._workers.discard(w))
 
         self._workers.add(worker)
         worker.start()
 
-    def on_loaded(self, rid, data):
+    def _fetch(self, params):
+        """Runs in the worker thread: the table rows, then the banner numbers."""
+        logs = self.api_client.list_audit_logs(**params)
+        try:
+            stats = self.api_client.request("GET", STATS_PATH)
+        except Exception as e:
+            print(f"[DEBUG] Audit stats failed: {e}")
+            stats = None
+        return logs, stats
+
+    def on_loaded(self, rid, payload):
         if rid != self._request_id:
             return
+
+        data, stats = payload
+        self.update_banners(stats)
 
         if isinstance(data, dict):
             results = data.get("results", [])
@@ -242,8 +303,16 @@ class AuditLogDashboard(QFrame):
         self.table.populate([self._to_row(r) for r in results])
         self.footer.set_state(self.page, total, self.page_size)
 
-    def on_error(self, rid, message):
-        if rid != self._request_id:
+    def update_banners(self, stats):
+        if not stats:
+            return  # keep the last good numbers
+        self.banner_total_actions.setHeader(stats.get("total_actions", 0))
+        self.banner_employees.setHeader(stats.get("employees", 0))
+        self.banner_chamas.setHeader(stats.get("chamas", 0))
+        self.banner_today.setHeader(stats.get("today", 0))
+
+    def on_error(self, rid, message, silent=False):
+        if rid != self._request_id or silent:
             return
         QMessageBox.warning(self, "Audit Logs", message)
 
@@ -318,5 +387,21 @@ class AuditLogDashboard(QFrame):
                 image: url(resources/down_arrow.svg);
                 width: 12px;
                 height: 12px;
+            }}
+            QPushButton#clear_filters_button{{
+                font-family: {FONT_FAMILY};
+                background-color: {COLOR_SIDEBAR_BG};
+                color: #FFFFFF;
+                font-size: 14px;
+                font-weight: 600;
+                border: none;
+                border-radius: 6px;
+                padding: 0 16px;
+            }}
+            QPushButton#clear_filters_button:hover{{
+                background: {COLOR_SIDEBAR_HOVER};
+            }}
+            QPushButton#clear_filters_button:pressed{{
+                background: {COLOR_SIDEBAR_SELECT};
             }}
         """)

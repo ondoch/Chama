@@ -79,6 +79,30 @@ class AssignView(ChamaAssignmentView):
         return self.chama_response()
 
 
+class SetRoleView(ChamaAssignmentView):
+    permission_classes = [PasswordUpToDate, has_perm("access.assign_chamas")]
+
+    def post(self, request, public_id):
+        if self.chama.status == Chama.Status.CLOSED:
+            raise ChamaClosed()
+        employee = self.employee()
+        assignment = self.open_assignment(employee)
+        if assignment is None:
+            raise ValidationError({"employee": "This employee is not assigned to the chama."})
+
+        role = str(request.data.get("role", "")).strip().lower()
+        if role not in Assignment.Role.values:
+            raise ValidationError({"role": f"Choose one of: {', '.join(Assignment.Role.values)}."})
+
+        if role != assignment.role:
+            with transaction.atomic():
+                assignment.role = role
+                assignment.save(update_fields=["role"])
+                record_audit(request.user, "chama.role_set", self.chama.pk, self.chama.chama_name,
+                             {"employee": employee_code(employee), "role": role})
+        return self.chama_response()
+
+
 class UnassignView(ChamaAssignmentView):
     permission_classes = [PasswordUpToDate, has_perm("access.assign_chamas")]
 
@@ -112,3 +136,4 @@ class AssignmentListView(generics.ListAPIView):
         if self.request.query_params.get("include_past") not in ("1", "true", "True"):
             qs = qs.filter(unassigned_at__isnull=True)
         return qs
+        

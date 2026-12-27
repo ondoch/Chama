@@ -2,7 +2,6 @@ from PyQt5.QtWidgets import (
     QFrame,
     QWidget,
     QLabel,
-    QPushButton,
     QHBoxLayout,
     QVBoxLayout,
     QMessageBox,
@@ -19,13 +18,14 @@ from components.style_constants import FONT_FAMILY, COLOR_TEXT_MUTED
 
 
 class Widget5(QFrame):
-    ROLE_OPTIONS = ["Treasurer", "Chair", "Secretary"]
+    ROLE_OPTIONS = ["Supervisor", "Facilitator"]
 
     def __init__(self, api_client, employee_id=None):
         super().__init__()
         self.api = api_client
         self.employee_id = employee_id
         self.all_chamas = []
+        self.loaded = False        # True once the chamas have arrived
         self._roles = {}
         self._workers = []
         self._load_token = 0
@@ -52,7 +52,7 @@ class Widget5(QFrame):
         search_container = QWidget()
         search_container_layout = QHBoxLayout(search_container)
 
-        search_input = SearchInput("Search...")
+        self.search_input = SearchInput("Search...")
         drop_down = FormDropdown(
             "Select a chama...",
             ["Mwangaza Women Chama", "Tumaini Group", "Upendo Chama"],
@@ -60,7 +60,7 @@ class Widget5(QFrame):
             icon_path="resources/down_arrow.svg",
         )
 
-        search_container_layout.addWidget(search_input, alignment=Qt.AlignLeft)
+        search_container_layout.addWidget(self.search_input, alignment=Qt.AlignLeft)
         search_container_layout.addWidget(drop_down, alignment=Qt.AlignRight)
 
         header_1 = QLabel("Available Chamas")
@@ -116,6 +116,8 @@ class Widget5(QFrame):
 
         self.setLayout(main_layout)
 
+        self.search_input.textChanged.connect(lambda _text: self._refresh_tables())
+
         self._refresh_tables()
 
     def _run(self, fn, on_success, on_error, *args, **kwargs):
@@ -137,6 +139,8 @@ class Widget5(QFrame):
 
     def set_employee_id(self, employee_id):
         self.employee_id = employee_id
+        self.loaded = False
+        self._roles = {}
         self.load_chamas()
 
     @staticmethod
@@ -156,6 +160,19 @@ class Widget5(QFrame):
             "role": self._roles.get(chama_id),
         }
 
+    def _fetch_role(self, chama_id, employee_id):
+        """Runs in the worker thread: the saved role for this employee, or None."""
+        try:
+            data = self.api.list_assignments(chama_id)
+        except ApiError as e:
+            print(f"[WARN] Could not load role: {e.message}")
+            return None
+
+        for item in self._results(data):
+            if str(item.get("employee_id")) == str(employee_id) and item.get("role"):
+                return str(item["role"]).title()
+        return None
+
     def load_chamas(self):
         self._load_token += 1
         token = self._load_token
@@ -167,7 +184,12 @@ class Widget5(QFrame):
                 self.api.list_chamas(page=None, assigned_to=employee_id)
                 if employee_id else []
             )
-            return {"available": available, "mine": mine}
+            roles = {}
+            for c in self._results(mine):
+                role = self._fetch_role(c["public_id"], employee_id)
+                if role:
+                    roles[c["public_id"]] = role
+            return {"available": available, "mine": mine, "roles": roles}
 
         self._run(
             fetch,
@@ -179,6 +201,7 @@ class Widget5(QFrame):
         if token is not None and token != self._load_token:
             return
 
+        self._roles.update(data.get("roles", {}))
         mine = [self._to_row(c, True) for c in self._results(data.get("mine"))]
         mine_ids = {c["id"] for c in mine}
         available = [
@@ -187,6 +210,7 @@ class Widget5(QFrame):
             if c["public_id"] not in mine_ids
         ]
         self.all_chamas = mine + available
+        self.loaded = True
         self._refresh_tables()
 
     def _live_action(self, fn, *args):
@@ -206,6 +230,12 @@ class Widget5(QFrame):
 
         self._run(fn, done, failed, *args)
 
+    def _save_role(self, chama_id, employee_id, role):
+        return self.api.request(
+            "POST", f"/api/chamas/{chama_id}/set-role/",
+            json={"employee": employee_id, "role": role.lower()},
+        )
+
     def assign_selected(self, employee_id, on_done=None, reload=True):
         chosen = [dict(c) for c in self.all_chamas if c["selected"]]
 
@@ -214,6 +244,8 @@ class Widget5(QFrame):
             for c in chosen:
                 try:
                     self.api.assign_chama(c["id"], employee_id)
+                    if c.get("role"):
+                        self._save_role(c["id"], employee_id, c["role"])
                 except ApiError as e:
                     failed.append(f'{c["name"]}: {e.message}')
             return failed
@@ -258,9 +290,15 @@ class Widget5(QFrame):
         else:
             self._live_action(self.api.unassign_chama, chama_id, self.employee_id)
 
+    def _matches_search(self, chama):
+        query = self.search_input.entry.text().strip().lower()
+        return query in str(chama.get("name", "")).lower()
+
     def _refresh_tables(self):
-        available = [c for c in self.all_chamas if not c["selected"]]
-        assigned = [c for c in self.all_chamas if c["selected"]]
+        # only what is shown gets filtered; all_chamas keeps every chama
+        shown = [c for c in self.all_chamas if self._matches_search(c)]
+        available = [c for c in shown if not c["selected"]]
+        assigned = [c for c in shown if c["selected"]]
         self.table_1.populate(available)
         self.table_2.populate(assigned)
 
@@ -276,12 +314,23 @@ class Widget5(QFrame):
         return dropdown
 
     def _on_role_changed(self, row, role):
+        if role not in self.ROLE_OPTIONS:
+            return
         chama_id = row.get("id")
         self._roles[chama_id] = role
         for chama in self.all_chamas:
             if chama["id"] == chama_id:
                 chama["role"] = role
                 break
+
+        # existing employee: save now. New employee: assign_selected saves it.
+        if self.employee_id is not None:
+            self._run(
+                self._save_role,
+                lambda _data: None,
+                lambda msg: self._show_error(f"Role not saved: {msg}"),
+                chama_id, self.employee_id, role,
+            )
 
     def edit_member(self, row):
         print("edit", row)

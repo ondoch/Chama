@@ -57,7 +57,7 @@ class EmployeePersonalInfo(QFrame):
 
         self.last_name = FormInput("resources/user.svg", "Last Name")
         self.phone_number = FormInput("resources/phone.svg", "Phone Number")
-        self.employee_id = GenerateFormInput("resources/emp.svg", "Employment Number")
+        self.employee_id = GenerateFormInput("resources/emp.svg", "Employment Number", kind="employee")
         self.employment_date = FormInput("resources/calender.svg", "Employment Date")
 
         column_1.addWidget(self.first_name)

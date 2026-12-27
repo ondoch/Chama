@@ -1,12 +1,14 @@
 from PyQt5.QtWidgets import (
     QFrame,
     QVBoxLayout,
-    QWidget
+    QWidget,
+    QCheckBox
 )
 from PyQt5.QtCore import Qt
 from components.style_constants import COLOR_BORDER
 from components.header import Header
 from components.checkbox import CheckBox
+
 
 class Container_1(QFrame):
     def __init__(self):
@@ -36,8 +38,25 @@ class Container_1(QFrame):
         container_layout.addWidget(self.update_chama)
         container_layout.addWidget(self.chama_settings)
 
+        items = [self.create_chama, self.view_chama,
+                 self.update_chama, self.chama_settings]
+        self.boxes = [w if isinstance(w, QCheckBox) else w.findChild(QCheckBox)
+                      for w in items]
+        self.select_all = header.select_all
+
+        self.select_all.clicked.connect(self.toggle_all)
+        for box in self.boxes:
+            box.toggled.connect(self.sync_select_all)
+
         main_layout.addWidget(container)
         self.setLayout(main_layout)
+
+    def toggle_all(self, checked):
+        for box in self.boxes:
+            box.setChecked(checked)
+
+    def sync_select_all(self):
+        self.select_all.setChecked(all(box.isChecked() for box in self.boxes))
 
     def setStylesheet(self):
         self.setStyleSheet(f"""

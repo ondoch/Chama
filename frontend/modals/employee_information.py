@@ -2,6 +2,7 @@ from datetime import date
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
+    QFrame,
     QVBoxLayout,
     QMessageBox,
     QDialog
@@ -42,11 +43,23 @@ class EmployeeInformation(QDialog):
         self.add_employee = AddEmployee(api_client)
         layout.addWidget(self.add_employee)
 
+        # the GenerateFormInput created with kind="employee"
+        self.number_input = next(
+            (w for w in self.add_employee.findChildren(QFrame)
+             if getattr(w, "kind", None) == "employee"),
+            None,
+        )
+        if self.number_input is None:
+            raise RuntimeError(
+                'Add GenerateFormInput(..., kind="employee") to the employee form.'
+            )
+
         self.add_employee.tab_1.employee_info.next_button.clicked.connect(self.savePersonalInfo)
         self.add_employee.tab_2.next_btn.clicked.connect(self.saveRolesandPermissions)
         self.add_employee.tab_3.finish_btn.clicked.connect(self.saveValues)
 
         self._prefill()
+        self._update_summary(self.employee)
 
         if self.is_edit:
             self.add_employee.set_employee_id(self.employee_id)
@@ -88,6 +101,11 @@ class EmployeeInformation(QDialog):
         last = emp.get("last_name") or ""
         if not (first or last) and emp.get("name"):
             first, _, last = str(emp["name"]).partition(" ")
+
+        if self.is_edit:
+            self.number_input.setValue(emp.get("employee_ID"))
+            # the number cannot change after creation
+            self.number_input.generate_btn.setEnabled(False)
 
         info.first_name.setValue(first)
         info.last_name.setValue(last)
@@ -134,6 +152,8 @@ class EmployeeInformation(QDialog):
             "phone number": employee_info.phone_number,
             "employment date": employee_info.employment_date,
         }
+        if not self.is_edit:
+            fields["employee number"] = self.number_input
 
         if self._validate(fields):
             return
@@ -149,7 +169,24 @@ class EmployeeInformation(QDialog):
             "status": "Active" if employee_info.toggle.isChecked() else "Inactive",
         }
 
+        # show what has just been typed
+        self._update_summary({
+            "first_name": employee_info.first_name.returnValue(),
+            "last_name": employee_info.last_name.returnValue(),
+            "email": employee_info.email_address.returnValue(),
+            "job_title": employee_info.job_title.returnValue(),
+            "status": employee_info.toggle.isChecked(),
+            "employee_ID": (self.employee.get("employee_ID") if self.is_edit
+                            else self.number_input.returnValue()),
+        })
+
         self.add_employee.employeeInformation()
+
+    def _update_summary(self, data):
+        # every summary card inside this dialog
+        for widget in self.findChildren(QFrame):
+            if hasattr(widget, "set_employee"):
+                widget.set_employee(data)
 
     def saveRolesandPermissions(self):
         self.values["Roles and Permissions"] = {
@@ -178,7 +215,7 @@ class EmployeeInformation(QDialog):
             if enabled
         ]
 
-        return {
+        payload = {
             "first_name": personal.get("first name", ""),
             "last_name": personal.get("last name", ""),
             "email": personal.get("email address", ""),
@@ -190,6 +227,9 @@ class EmployeeInformation(QDialog):
             "roles": roles,
             "permissions": permissions,
         }
+        if not self.is_edit:
+            payload["employee_ID"] = self.number_input.returnValue()
+        return payload
 
     def saveValues(self):
         if "Personal Information" not in self.values:
@@ -251,6 +291,9 @@ class EmployeeInformation(QDialog):
 
     def _on_save_error(self, message):
         self.add_employee.tab_3.finish_btn.setEnabled(True)
+        if "generate another" in message.lower():
+            self.number_input.generate_btn.setEnabled(True)
+            self.number_input.generate_btn.setCursor(Qt.PointingHandCursor)
         title = "Could not update employee" if self.is_edit else "Could not create employee"
         QMessageBox.critical(self, title, message)
 

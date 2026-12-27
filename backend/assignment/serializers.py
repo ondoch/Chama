@@ -13,10 +13,9 @@ class AssignmentSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Assignment
-        fields = ["id", "chama", "employee_id", "employee_number", "employee_name", "assigned_by",
-                  "assigned_at", "unassigned_at"]
+        fields = ["id", "chama", "employee_id", "employee_number", "employee_name", "role",
+                  "assigned_by", "assigned_at", "unassigned_at"]
         read_only_fields = fields
 
     def get_employee_number(self, assignment):
         return employee_code(assignment.employee)
-    

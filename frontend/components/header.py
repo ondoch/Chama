@@ -8,12 +8,13 @@ from PyQt5.QtGui import QPixmap
 from PyQt5.QtCore import Qt
 
 from components.style_constants import (
-    COLOR_TEXT_PRIMARY, 
-    FONT_FAMILY, 
-    COLOR_CARD_BG, 
+    COLOR_TEXT_PRIMARY,
+    FONT_FAMILY,
+    COLOR_CARD_BG,
     COLOR_BORDER,
     COLOR_ACCENT_BLUE,
     COLOR_ACCENT_BLUE_BG)
+
 
 class Header(QFrame):
     def __init__(self, header):
@@ -24,23 +25,23 @@ class Header(QFrame):
 
     def initUI(self):
         main_layout = QHBoxLayout()
-        main_layout.setContentsMargins(0,0,0,0)
+        main_layout.setContentsMargins(0, 0, 0, 0)
 
         icon = QLabel()
-        icon.setFixedSize(30,30)
+        icon.setFixedSize(30, 30)
         pixmap = QPixmap("resources/group.svg")
         icon.setPixmap(pixmap.scaled(30, 30, Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
         label = QLabel(self.header)
         label.setObjectName("header")
 
-        select_all = QCheckBox("Select all")
-        select_all.setObjectName("select_all")
+        self.select_all = QCheckBox("Select all")
+        self.select_all.setObjectName("select_all")
 
         main_layout.addWidget(icon)
         main_layout.addWidget(label)
         main_layout.addStretch()
-        main_layout.addWidget(select_all)
+        main_layout.addWidget(self.select_all)
 
         self.setLayout(main_layout)
 

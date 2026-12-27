@@ -53,7 +53,7 @@ class Tab1(QFrame):
         self.contribution = FormInput("resources/contribution.svg", "Amount of contribution")
         self.pool_percentage = FormInput("resources/percent.svg", "Pool percentage e.g 10%")
 
-        self.registration_number = GenerateFormInput("resources/certificate.svg", "Chama registration number")
+        self.registration_number = GenerateFormInput("resources/certificate.svg", "Chama registration number", kind="chama")
         self.meeting_frequency = FormInput("resources/calender.svg", "Meeting frequency")
         self.share_percentage = FormInput("resources/percent.svg", "Chama share percentage distribution e.g 10%")
         self.loan_percentage = FormInput("resources/percent.svg", "Loan percentage e.g 10%")

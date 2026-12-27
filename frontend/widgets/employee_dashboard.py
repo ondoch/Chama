@@ -1,7 +1,6 @@
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QPixmap
 from PyQt5.QtWidgets import (
-    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -11,7 +10,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from api.api_client import APIClient, FetchEmployeesWorker, ApiWorker
+from api.api_client import APIClient, ApiWorker
 
 from components.banner_4 import Banner4
 from components.form_dropdown import FormDropdown
@@ -29,21 +28,27 @@ from components.style_constants import (
 )
 from modals.employee_information import EmployeeInformation
 
+DEFAULT_PAGE_SIZE = 10     # used if the table cannot measure itself
+MIN_PAGE_SIZE = 5
+MAX_PAGE_SIZE = 100        # must match max_page_size on EmployeePagination
+EMPLOYEES_PATH = "/api/employees/"
+STATS_PATH = "/api/employees/stats/"
+
 
 class EmployeeDashboard(QFrame):
 
     def __init__(self, api_client=None):
         super().__init__()
         self.api_client = api_client or APIClient()
-        self.employees = []
-        self.fetch_worker = None
+        self.page = 1
+        self.page_size = DEFAULT_PAGE_SIZE
+        self._loaded = False
+        self._request_id = 0
         self._workers = set()
 
         self.initUI()
         self.setStylesheet()
-        self.updateBanners()
-
-        self.loadEmployeesFromBackend()
+        self.connect_signals()
 
     def initUI(self):
         main_layout = QVBoxLayout(self)
@@ -129,19 +134,10 @@ class EmployeeDashboard(QFrame):
         self.search = SearchInput("Search...")
         self.status_dropdown = FormDropdown(
             "All",
-            ["Active", "Inactive", "Onboarding"],
+            ["Active", "Inactive"],
             height=40,
             icon_path="resources/down_arrow.svg",
         )
-
-        self.search.textChanged.connect(self.applyFilters)
-
-        if hasattr(self.status_dropdown, "currentTextChanged"):
-            self.status_dropdown.currentTextChanged.connect(self.applyFilters)
-        elif hasattr(self.status_dropdown, "combo"):
-            self.status_dropdown.combo.currentTextChanged.connect(
-                self.applyFilters
-            )
 
         search_widget_layout.addWidget(self.search, alignment=Qt.AlignLeft)
         search_widget_layout.addStretch()
@@ -155,67 +151,158 @@ class EmployeeDashboard(QFrame):
         container_widget_layout.addWidget(search_widget)
 
         self.table = MembersTable(on_view=self.openViewEmployee)
-        self.table.populate(self.employees)
-        container_widget_layout.addWidget(self.table)
+        container_widget_layout.addWidget(self.table, stretch=1)
 
-        footer = Pagination()
-        container_widget_layout.addWidget(footer, alignment=Qt.AlignBottom)
+        self.footer = Pagination(page_size=self.page_size, noun="employees")
+        container_widget_layout.addWidget(self.footer)
 
         main_layout.addWidget(container_widget)
 
-    def loadEmployeesFromBackend(self):
-        self.fetch_worker = FetchEmployeesWorker(self.api_client)
-        self.fetch_worker.success.connect(self.onEmployeesFetched)
-        self.fetch_worker.error.connect(self.onEmployeesFetchError)
-        self.fetch_worker.start()
+    def connect_signals(self):
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(400)
+        self._search_timer.timeout.connect(self.reset_and_load)
 
-    def onEmployeesFetched(self, employee_list):
-        self.employees = employee_list
-        self.applyFilters()
-        self.updateBanners()
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(250)
+        self._resize_timer.timeout.connect(self.apply_page_size)
 
-    def onEmployeesFetchError(self, error_msg):
-        print(f"[ERROR] Failed to fetch employees: {error_msg}")
-        QMessageBox.warning(self, "Could not load employees", error_msg)
+        self.search.textChanged.connect(lambda _text: self._search_timer.start())
+        # the dropdown is either a combo box itself or wraps one
+        self.status_combo = getattr(self.status_dropdown, "combo", self.status_dropdown)
+        self.status_combo.currentTextChanged.connect(lambda _text: self.reset_and_load())
+        self.clear_btn.clicked.connect(self.clearFilters)
+        self.footer.page_changed.connect(self.go_to_page)
 
-    def applyFilters(self):
-        query = self.search.entry.text().strip().lower()
-        if hasattr(self.status_dropdown, "currentText"):
-            selected_status = self.status_dropdown.currentText()
-        elif hasattr(self.status_dropdown, "combo"):
-            selected_status = self.status_dropdown.combo.currentText()
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._loaded:
+            self._loaded = True
+            QTimer.singleShot(0, lambda: self.apply_page_size(force=True))
         else:
-            selected_status = "All"
+            QTimer.singleShot(0, self.loadEmployeesFromBackend)
 
-        filtered = []
-        for emp in self.employees:
-            emp_status = str(emp.get("status", "")).strip()
-            status_match = (
-                selected_status == "All"
-                or emp_status.lower() == selected_status.lower()
-            )
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._loaded:
+            self._resize_timer.start()
 
-            text_fields = [
-                str(emp.get("name", "")),
-                str(emp.get("first_name", "")),
-                str(emp.get("last_name", "")),
-                str(emp.get("email", "")),
-                str(emp.get("role", "")),
-                str(emp.get("phone", "")),
-            ]
-            search_match = (not query) or any(
-                query in field.lower() for field in text_fields
-            )
+    def apply_page_size(self, force=False):
+        fit = DEFAULT_PAGE_SIZE
+        if hasattr(self.table, "rows_that_fit"):
+            fit = max(MIN_PAGE_SIZE, min(MAX_PAGE_SIZE, self.table.rows_that_fit()))
+        if fit == self.page_size and not force:
+            return
 
-            if status_match and search_match:
-                filtered.append(emp)
+        first_index = (self.page - 1) * self.page_size
+        self.page_size = fit
+        self.page = first_index // fit + 1
+        self.loadEmployeesFromBackend()
 
-        self.table.populate(filtered)
+    def reset_and_load(self):
+        self.page = 1
+        self.loadEmployeesFromBackend()
+
+    def go_to_page(self, page):
+        self.page = page
+        self.loadEmployeesFromBackend()
+
+    def clearFilters(self):
+        # block signals so clearing causes only one reload
+        widgets = (self.search.entry, self.status_combo)
+        for widget in widgets:
+            widget.blockSignals(True)
+
+        self.search.entry.clear()
+        self.status_combo.setCurrentIndex(self.status_combo.findText("All"))
+
+        for widget in widgets:
+            widget.blockSignals(False)
+
+        self._search_timer.stop()
+        self.reset_and_load()
+
+    def loadEmployeesFromBackend(self):
+        self._request_id += 1
+        rid = self._request_id
+
+        params = {"page": self.page, "page_size": self.page_size}
+        search = self.search.entry.text().strip()
+        if search:
+            params["search"] = search
+        status = self.status_combo.currentText()
+        if status in ("Active", "Inactive"):
+            params["status"] = status.lower()
+
+        worker = ApiWorker(self._fetch, params)
+        worker.success.connect(lambda data, rid=rid: self.on_loaded(rid, data))
+        worker.error.connect(lambda msg, rid=rid: self.on_error(rid, msg))
+        worker.finished.connect(lambda w=worker: self._workers.discard(w))
+        self._workers.add(worker)
+        worker.start()
+
+    def _fetch(self, params):
+        """Runs in the worker thread: one page of rows, then the banner totals."""
+        data = self.api_client.request("GET", EMPLOYEES_PATH, params=params)
+        try:
+            stats = self.api_client.request("GET", STATS_PATH)
+        except Exception as e:
+            print(f"[DEBUG] Employee stats failed: {e}")
+            stats = None
+        return data, stats
+
+    def on_loaded(self, rid, payload):
+        if rid != self._request_id:
+            return
+
+        data, stats = payload
+        if isinstance(data, dict):
+            results = data.get("results", [])
+            total = data.get("count", len(results))
+        else:
+            results = data or []
+            total = len(results)
+
+        # the last row of the last page may be gone
+        if not results and total and self.page > 1:
+            self.page = max(1, -(-total // self.page_size))
+            self.loadEmployeesFromBackend()
+            return
+
+        self.table.populate([self._to_row(e) for e in results])
+        self.footer.set_state(self.page, total, self.page_size)
+        self.updateBanners(stats)
+
+    def on_error(self, rid, message):
+        if rid != self._request_id:
+            return
+        QMessageBox.warning(self, "Could not load employees", message)
+
+    @staticmethod
+    def _to_row(emp):
+        first = emp.get("first_name", "")
+        last = emp.get("last_name", "")
+        roles = emp.get("roles") or []
+        return {
+            "id": emp.get("id"),
+            "name": f"{first} {last}".strip() or emp.get("email", "Unknown"),
+            "first_name": first,
+            "last_name": last,
+            "email": emp.get("email", ""),
+            "phone": emp.get("phone_number", ""),
+            "role": ", ".join(r.replace("_", " ").title() for r in roles)
+                    or emp.get("job_title") or "Employee",
+            "chamas_managed": emp.get("chamas_managed_count", 0),
+            "status": "Active" if emp.get("status") else "Inactive",
+            "raw_data": emp,
+        }
 
     def openAddEmployee(self):
         dialog = EmployeeInformation(self.api_client, parent=self)
-        if dialog.exec() == QDialog.Accepted:
-            self.loadEmployeesFromBackend()
+        dialog.exec()
+        self.loadEmployeesFromBackend()
 
     def openViewEmployee(self, row):
         employee_id = row.get("id")
@@ -240,40 +327,16 @@ class EmployeeDashboard(QFrame):
         dialog = EmployeeInformation(
             self.api_client, employee=data, parent=self
         )
-        if dialog.exec() == QDialog.Accepted:
-            self.loadEmployeesFromBackend()
+        dialog.exec()
+        self.loadEmployeesFromBackend()
 
-    def removeEmployee(self, index):
-        if 0 <= index < len(self.employees):
-            del self.employees[index]
-            self.applyFilters()
-            self.updateBanners()
-
-    def updateBanners(self):
-        total_employees = len(self.employees)
-
-        active_employees = sum(
-            1
-            for e in self.employees
-            if str(e.get("status", "Active")).lower() == "active"
-        )
-        inactive_employees = sum(
-            1
-            for e in self.employees
-            if str(e.get("status", "")).lower() == "inactive"
-        )
-
-        total_managed_chamas = 0
-        for e in self.employees:
-            try:
-                total_managed_chamas += int(e.get("chamas_managed", 0))
-            except (TypeError, ValueError):
-                pass
-
-        self.banner_total.setHeader(total_employees)
-        self.banner_active.setHeader(active_employees)
-        self.banner_inactive.setHeader(inactive_employees)
-        self.banner_managed_chamas.setHeader(total_managed_chamas)
+    def updateBanners(self, stats):
+        if not stats:
+            return  # keep the last good numbers
+        self.banner_total.setHeader(stats.get("total", 0))
+        self.banner_active.setHeader(stats.get("active", 0))
+        self.banner_inactive.setHeader(stats.get("inactive", 0))
+        self.banner_managed_chamas.setHeader(stats.get("managed_chamas", 0))
 
     def setStylesheet(self):
         self.setStyleSheet(f"""

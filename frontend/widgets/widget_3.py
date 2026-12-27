@@ -7,7 +7,6 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt
 
 from components.check_statement import CheckStatement
-from components.information import Information
 from components.banner import Banner
 from components.banner_2 import Banner2
 
