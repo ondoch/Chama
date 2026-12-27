@@ -11,6 +11,8 @@ from authentication.permissions import PasswordUpToDate
 from employee.models import Employee
 
 from .models import Chama
+from .onboarding import pending_only
+from .pagination import CustomPagination
 from .permissions import ChamaPermission
 from .serializers import ChamaSerializer, employee_code
 from .services import (
@@ -37,10 +39,17 @@ class ChamaViewSet(
     viewsets.GenericViewSet,
 ):
     serializer_class = ChamaSerializer
+    pagination_class = CustomPagination
     permission_classes = [PasswordUpToDate, ChamaPermission]
     lookup_field = "public_id"
     filter_backends = [filters.SearchFilter]
-    search_fields = ["chama_name", "registration_number", "description"]
+    search_fields = ["chama_name", "registration_number", "description", "status"]
+
+    def paginate_queryset(self, queryset):
+        # without ?page= return everything, so assignment lists stay complete
+        if "page" not in self.request.query_params:
+            return None
+        return super().paginate_queryset(queryset)
 
     def get_queryset(self):
         qs = with_extras(scoped_chamas(self.request.user)).select_related("created_by__user")
@@ -51,7 +60,11 @@ class ChamaViewSet(
 
         if params.get("unassigned") in TRUE:
             qs = only_unassigned(qs)
-            
+
+        # ?pending=true lists only chamas that have not finished onboarding
+        if params.get("pending") in TRUE:
+            qs = pending_only(qs)
+
         assigned_to = params.get("assigned_to")
         if assigned_to:
             if not assigned_to.isdigit():
@@ -62,7 +75,8 @@ class ChamaViewSet(
             ).values("pk")
             qs = qs.filter(pk__in=mine)
 
-        return qs
+        # a fixed order keeps rows from jumping between pages
+        return qs.order_by("-created_at", "-pk")
 
     def fresh(self, chama):
         return self.get_serializer(
@@ -132,12 +146,15 @@ class ChamaViewSet(
     @action(detail=False, methods=["get"])
     def stats(self, request):
         visible = scoped_chamas(request.user)
+        rows = self.get_serializer(with_extras(visible), many=True).data
         data = {
             "total": visible.count(),
             **{value: visible.filter(status=value).count() for value in Chama.Status.values},
             "members": visible.aggregate(
                 n=Count("members", filter=Q(members__is_active=True))
             )["n"],
+            "officials": sum(row.get("officials_count") or 0 for row in rows),
+            "pending_approvals": pending_only(visible).count(),
         }
         if has_oversight(request.user):
             data["unassigned"] = only_unassigned(visible).count()
@@ -192,4 +209,3 @@ class ChamaReportView(APIView):
                 ],
             }
         )
-    

@@ -2,6 +2,7 @@ from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
 from .models import Chama
+from .onboarding import onboarding_percentage, onboarding_steps
 from .services import ChamaClosed
 
 
@@ -53,6 +54,8 @@ class ChamaSerializer(serializers.ModelSerializer):
     officials_count = serializers.SerializerMethodField()
     assigned_to = serializers.SerializerMethodField()
     created_by = serializers.SerializerMethodField()
+    onboarding_steps = serializers.SerializerMethodField()
+    progress = serializers.SerializerMethodField()
 
     class Meta:
         model = Chama
@@ -73,16 +76,14 @@ class ChamaSerializer(serializers.ModelSerializer):
             "member_count",
             "officials_count",
             "assigned_to",
+            "onboarding_steps",
+            "progress",
         ]
 
         read_only_fields = [
             "public_id",
             "status",
             "created_at",
-            "created_by",
-            "member_count",
-            "officials_count",
-            "assigned_to",
         ]
 
     def get_member_count(self, chama):
@@ -100,6 +101,19 @@ class ChamaSerializer(serializers.ModelSerializer):
             return count
 
         return chama.officials.filter(ended_on__isnull=True).count()
+
+    def get_onboarding_steps(self, chama):
+        return onboarding_steps(
+            self.get_member_count(chama), self.get_officials_count(chama)
+        )
+
+    def get_progress(self, chama):
+        # a chama that has left onboarding has finished it
+        if chama.status == Chama.Status.ACTIVE:
+            return 100
+        return onboarding_percentage(
+            self.get_member_count(chama), self.get_officials_count(chama)
+        )
 
     def get_assigned_to(self, chama):
         return [
