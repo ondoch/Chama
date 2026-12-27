@@ -36,10 +36,10 @@ class MainWindow(QWidget):
         side_bar = Sidebar()
 
         self.stacked_widget = QStackedWidget()
-        self.stacked_widget.addWidget(DashboardWindow())     # 0 - Dashboard
+        self.stacked_widget.addWidget(DashboardWindow(self.api))     # 0 - Dashboard
         self.stacked_widget.addWidget(ChamasWindow(self.api))        # 1 - Chamas
         self.stacked_widget.addWidget(EmployeeWindow(api=self.api))  # 2 - Employees
-        self.stacked_widget.addWidget(OnboardingWindow())    # 3 - Onboarding
+        self.stacked_widget.addWidget(OnboardingWindow(self.api))    # 3 - Onboarding
         self.stacked_widget.addWidget(ReportsWindow())       # 4 - Reports
         self.stacked_widget.addWidget(AuditLogWindow(self.api))      # 5 - Audit logs
 

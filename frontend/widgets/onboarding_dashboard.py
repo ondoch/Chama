@@ -1,19 +1,13 @@
+from datetime import datetime, timezone
+
 from PyQt5.QtWidgets import (
-    QBoxLayout,
-    QFrame,
-    QGridLayout,
-    QHBoxLayout,
-    QLabel,
-    QPushButton,
-    QScrollArea,
-    QSizePolicy,
-    QVBoxLayout,
-    QWidget,
+    QBoxLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox,
+    QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
-
 from PyQt5.QtGui import QPixmap
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer
 
+from api.api_client import APIClient, ApiWorker
 from components.banner_4 import Banner4
 from components.form_dropdown import FormDropdown
 from components.onboarding_table import OnboardingTable
@@ -21,10 +15,7 @@ from components.employee_activity import EmployeeActivity
 from components.donut_card import DonutChartCard
 from components.search_input import SearchInput
 from components.style_constants import (
-    COLOR_TEXT_PRIMARY,
-    COLOR_TEXT_MUTED,
-    FONT_FAMILY,
-    COLOR_BORDER,
+    COLOR_TEXT_PRIMARY, COLOR_TEXT_MUTED, FONT_FAMILY, COLOR_BORDER,
 )
 
 TABLE_MIN_HEIGHT = 320
@@ -34,36 +25,94 @@ BANNERS_2COL_BELOW = 880
 SIDE_CARDS_ROW_FROM = 760
 FILTERS_2COL_BELOW = 640
 
-SAMPLE_CHAMAS = [
-    {"chama_name": "Tumaini Group",      "facilitator": "Mary Wanjiku", "progress": 80,
-     "status": "Rules",     "started": "20 Aug 2026"},
-    {"chama_name": "Jirani Chama",       "facilitator": "Jane Njeri",   "progress": 60,
-     "status": "Officials", "started": "18 Aug 2026"},
-    {"chama_name": "Upendo Women",       "facilitator": "Mary Wanjiku", "progress": 90,
-     "status": "Review",    "started": "16 Aug 2026"},
-    {"chama_name": "Baraka Investment",  "facilitator": "Peter Otieno", "progress": 40,
-     "status": "Members",   "started": "14 Aug 2026"},
-    {"chama_name": "Mwangaza Women",     "facilitator": "Jane Njeri",   "progress": 100,
-     "status": "Active",    "started": "10 Aug 2026"},
-    {"chama_name": "Umoja Savings",      "facilitator": "Peter Otieno", "progress": 25,
-     "status": "Rules",     "started": "08 Aug 2026"},
-    {"chama_name": "Jamii Traders",      "facilitator": "Mary Wanjiku", "progress": 70,
-     "status": "Officials", "started": "05 Aug 2026"},
-    {"chama_name": "Tumaini Youth",      "facilitator": "Jane Njeri",   "progress": 55,
-     "status": "Members",   "started": "02 Aug 2026"},
-]
+# name: (colour, progress %, stage shown in the table, banner subtitle)
+STAGES = {
+    "Waiting":         ("#8AA2C3", 25,  "Created",   "Chama created"),
+    "In progress":     ("#0066FF", 50,  "Members",   "Adding members"),
+    "Almost done":     ("#FFD900", 75,  "Officials", "Setting officials"),
+    "Needs attention": ("#FF002B", None, "Suspended", "Flagged or suspended"),
+    "Completed":       ("#05FA80", 100, "Active",    "Done and active"),
+}
+CATEGORIES = [(name, stage[0]) for name, stage in STAGES.items()]
+
+ACTIVITY_TEXT = {
+    "chama.created": "Started onboarding",
+    "chama.updated": "Updated",
+    "chama.assigned": "Assigned a facilitator to",
+    "chama.unassigned": "Removed a facilitator from",
+    "chama.status_changed": "Changed the status of",
+}
+
+
+def parse_time(value):
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def time_ago(value):
+    then = parse_time(value)
+    if then is None:
+        return ""
+    seconds = (datetime.now(timezone.utc) - then).total_seconds()
+    if seconds < 60:
+        return "Just now"
+    for size, unit in ((86400, "day"), (3600, "hour"), (60, "minute")):
+        if seconds >= size:
+            count = int(seconds // size)
+            return f"{count} {unit}{'s' if count != 1 else ''} ago"
+
+
+def stage_of(chama):
+    """The one place that decides which stage a chama is in."""
+    if chama.get("status") == "suspended":
+        return "Needs attention"
+    if chama.get("status") == "active":
+        return "Completed"
+    if chama.get("officials_count", 0) > 0:
+        return "Almost done"
+    if chama.get("member_count", 0) > 0:
+        return "In progress"
+    return "Waiting"
+
+
+def to_row(chama):
+    category = stage_of(chama)
+    colour, progress, stage, _ = STAGES[category]
+    if progress is None:    # a suspended chama keeps the progress it had reached
+        if chama.get("officials_count", 0) > 0:
+            progress = 75
+        elif chama.get("member_count", 0) > 0:
+            progress = 50
+        else:
+            progress = 25
+
+    created = parse_time(chama.get("created_at"))
+    assigned = chama.get("assigned_to") or []
+    return {
+        "public_id": chama.get("public_id"),
+        "chama_name": chama.get("chama_name", ""),
+        "facilitator": assigned[0]["name"] if assigned else "Unassigned",
+        "progress": progress,
+        "color": colour,        # for the progress bar, same as the donut
+        "status": stage,
+        "started": created.astimezone().strftime("%d %b %Y") if created else "",
+        "category": category,
+    }
 
 
 class Onboarding(QFrame):
-    def __init__(self):
+    def __init__(self, api_client=None):
         super().__init__()
         self.setObjectName("onboarding")
+        self.api_client = api_client or APIClient()
+        self.rows = []
+        self._workers = set()
 
         self.initUi()
         self.setStylesheet()
-
-        self.load_sample_chamas()
-        self.load_sample_activities()
+        self.connect_signals()
 
     def initUi(self):
         main_layout = QHBoxLayout(self)
@@ -81,9 +130,7 @@ class Onboarding(QFrame):
         icon = QLabel()
         icon.setFixedSize(50, 50)
         pixmap = QPixmap("resources/onboarding_1.svg")
-        icon.setPixmap(
-            pixmap.scaled(49, 49, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        )
+        icon.setPixmap(pixmap.scaled(49, 49, Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
         text_col = QVBoxLayout()
         text_col.setSpacing(2)
@@ -100,71 +147,37 @@ class Onboarding(QFrame):
         header_widget.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         content.addWidget(header_widget)
 
-        self.banner_in_progress = Banner4(
-            "resources/in_progress.svg",
-            "0",
-            "In progress",
-            "Chamas being set up"
-        )
-        self.banner_almost_done = Banner4(
-            "resources/almost_done.svg",
-            "0",
-            "Almost done",
-            "Ready for activation"
-        )
-        self.banner_pending = Banner4(
-            "resources/paused.svg",
-            "0",
-            "Waiting",
-            "Pending information",
-        )
-        self.banner_warning = Banner4(
-            "resources/warning.svg",
-            "0",
-            "Needs attention",
-            "Requires intervention",
-        )
-        self._banners = [
-            self.banner_in_progress,
-            self.banner_almost_done,
-            self.banner_pending,
-            self.banner_warning,
-        ]
+        icons = {
+            "Waiting": "resources/paused.svg",
+            "In progress": "resources/in_progress.svg",
+            "Almost done": "resources/almost_done.svg",
+            "Needs attention": "resources/warning.svg",
+            "Completed": "resources/active_users.svg",
+        }
+        self.stage_banners = {
+            name: Banner4(icons[name], "0", name, stage[3])
+            for name, stage in STAGES.items()
+        }
+        self._banners = list(self.stage_banners.values())
         for banner in self._banners:
             banner.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
 
         self.banner_grid = QGridLayout()
         self.banner_grid.setSpacing(12)
         self._banner_cols = 0
-        self._reflow_banners(4)
+        self._reflow_banners(5)
         content.addLayout(self.banner_grid)
 
         self.search = SearchInput("Search...")
-
-        self.facilitators_dropdown = FormDropdown(
-            "All",
-            ["Active", "Inactive", "Onboarding"],
-            height=40,
-            icon_path="resources/down_arrow.svg",
-        )
-        self.progress_dropdown = FormDropdown(
-            "All",
-            ["Active", "Inactive", "Onboarding"],
-            height=40,
-            icon_path="resources/down_arrow.svg",
-        )
-        self.status_dropdown = FormDropdown(
-            "All",
-            ["Active", "Inactive", "Onboarding"],
-            height=40,
-            icon_path="resources/down_arrow.svg",
-        )
+        self.facilitators_dropdown = self._make_dropdown([])
+        self.progress_dropdown = self._make_dropdown(["25%", "50%", "75%", "100%"])
+        self.status_dropdown = self._make_dropdown(
+            [stage[2] for stage in STAGES.values()])
 
         self.clear_btn = QPushButton("Clear Filters")
         self.clear_btn.setObjectName("clear_filters_button")
         self.clear_btn.setCursor(Qt.PointingHandCursor)
         self.clear_btn.setFixedSize(110, 40)
-        self.clear_btn.clicked.connect(self.clear_filters)
 
         self._filter_boxes = [
             self._make_filter("Facilitator", self.facilitators_dropdown),
@@ -180,9 +193,7 @@ class Onboarding(QFrame):
         self._reflow_filters(4)
 
         self.onboarding_chamas_table = OnboardingTable()
-        self.onboarding_chamas_table.setSizePolicy(
-            QSizePolicy.Expanding, QSizePolicy.Expanding
-        )
+        self.onboarding_chamas_table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.onboarding_chamas_table.setMinimumHeight(TABLE_MIN_HEIGHT)
 
         left_col = QVBoxLayout()
@@ -195,13 +206,7 @@ class Onboarding(QFrame):
         self.card_chart = DonutChartCard(
             title="Chama Onboarding",
             center_caption="Total Chamas",
-            data=[
-                ("Completed",       3, "#05FA80"),
-                ("In progress",     2, "#0066FF"),
-                ("Almost done",     4, "#FFD900"),
-                ("Needs attention", 1, "#FF002B"),
-                ("Waiting",         1, "#8AA2C3"),
-            ],
+            data=[(name, 0, colour) for name, colour in CATEGORIES],
         )
         self.card_chart.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.card_chart.setMinimumHeight(CARD_MIN_HEIGHT)
@@ -261,6 +266,134 @@ class Onboarding(QFrame):
 
         content.addWidget(scroll, 1)
 
+    def _make_dropdown(self, items):
+        return FormDropdown("All", ["All"] + items, height=40,
+                            icon_path="resources/down_arrow.svg")
+
+    @staticmethod
+    def _combo(dropdown):
+        return getattr(dropdown, "combo", dropdown)
+
+    def connect_signals(self):
+        self.search.textChanged.connect(lambda _text: self.apply_filters())
+        for dropdown in (self.facilitators_dropdown, self.progress_dropdown,
+                         self.status_dropdown):
+            self._combo(dropdown).currentTextChanged.connect(
+                lambda _text: self.apply_filters())
+        self.clear_btn.clicked.connect(self.clear_filters)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self.refresh)    # fresh data on every visit
+
+    def refresh(self):
+        if self._workers:
+            return
+        worker = ApiWorker(self._fetch)
+        worker.success.connect(self.on_loaded)
+        worker.error.connect(
+            lambda msg: QMessageBox.warning(self, "Onboarding", msg))
+        worker.finished.connect(lambda w=worker: self._workers.discard(w))
+        self._workers.add(worker)
+        worker.start()
+
+    def _fetch(self):
+        """Runs in the worker thread."""
+        chamas = self.api_client.list_chamas(page=None)    # every chama
+        try:
+            logs = self.api_client.list_audit_logs(page=1, page_size=100, search="chama.")
+        except Exception as e:    # e.g. no permission to view audits
+            print(f"[DEBUG] Activities unavailable: {e}")
+            logs = []
+        return chamas, logs
+
+    def on_loaded(self, payload):
+        chamas, logs = payload
+        if isinstance(chamas, dict):
+            chamas = chamas.get("results", [])
+        if isinstance(logs, dict):
+            logs = logs.get("results", [])
+
+        self.rows = [to_row(c) for c in chamas or [] if c.get("status") != "closed"]
+        self.update_facilitators()
+        self.update_summary()
+        self.apply_filters()
+
+        self.clear_activities()
+        for log in (logs or [])[:10]:
+            text = ACTIVITY_TEXT.get(log.get("action"), log.get("action", ""))
+            self.add_activity(
+                log.get("actor_email") or "System",
+                f"{text} '{log.get('target_label', '')}'",
+                time_ago(log.get("created_at")),
+            )
+
+    def update_facilitators(self):
+        combo = self._combo(self.facilitators_dropdown)
+        selected = combo.currentText()
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItems(["All"] + sorted({row["facilitator"] for row in self.rows}))
+        combo.setCurrentIndex(max(0, combo.findText(selected)))
+        combo.blockSignals(False)
+
+    def update_summary(self):
+        counts = {name: 0 for name, _ in CATEGORIES}
+        for row in self.rows:
+            counts[row["category"]] += 1
+
+        for name, banner in self.stage_banners.items():
+            banner.setHeader(counts[name])
+        self.load_onboarding(
+            [(name, counts[name], colour) for name, colour in CATEGORIES])
+
+    def apply_filters(self):
+        query = self.search.entry.text().strip().lower()
+        facilitator = self._combo(self.facilitators_dropdown).currentText()
+        progress = self._combo(self.progress_dropdown).currentText()
+        status = self._combo(self.status_dropdown).currentText()
+
+        self.load_chamas([
+            row for row in self.rows
+            if (query in row["chama_name"].lower() or query in row["facilitator"].lower())
+            and facilitator in ("", "All", row["facilitator"])
+            and progress in ("", "All", f"{row['progress']}%")
+            and status in ("", "All", row["status"])
+        ])
+
+    def clear_filters(self):
+        widgets = [self.search.entry] + [
+            self._combo(d) for d in (self.facilitators_dropdown,
+                                     self.progress_dropdown, self.status_dropdown)]
+        for widget in widgets:
+            widget.blockSignals(True)
+
+        self.search.entry.clear()
+        for combo in widgets[1:]:
+            combo.setCurrentIndex(combo.findText("All"))
+
+        for widget in widgets:
+            widget.blockSignals(False)
+        self.apply_filters()
+
+    def load_chamas(self, rows):
+        self.onboarding_chamas_table.populate(rows)
+
+    def load_onboarding(self, data):
+        self.card_chart.set_data(data)
+
+    def add_activity(self, name, activity, time_text, avatar_path=None):
+        kwargs = {"avatar_path": avatar_path} if avatar_path else {}
+        row = EmployeeActivity(name, activity, time_text, **kwargs)
+        self.recent_onboarding_layout.insertWidget(
+            self.recent_onboarding_layout.count() - 1, row)
+
+    def clear_activities(self):
+        while self.recent_onboarding_layout.count() > 1:
+            item = self.recent_onboarding_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
     def _make_filter(self, text, dropdown):
         box = QWidget()
         layout = QVBoxLayout(box)
@@ -300,7 +433,7 @@ class Onboarding(QFrame):
 
     def _banners_need_width(self):
         banners = sum(b.minimumSizeHint().width() for b in self._banners)
-        return max(BANNERS_2COL_BELOW, banners + 3 * 12 + 80)
+        return max(BANNERS_2COL_BELOW, banners + 4 * 12 + 80)
 
     def _reflow_filters(self, columns):
         if columns != self._filter_cols:
@@ -325,58 +458,10 @@ class Onboarding(QFrame):
         super().resizeEvent(event)
         width = event.size().width()
         stacked = width < STACK_BODY_BELOW
-        self._reflow_banners(4 if width >= self._banners_need_width() else 2)
+        self._reflow_banners(5 if width >= self._banners_need_width() else 3)
         self._reflow_filters(4 if width >= FILTERS_2COL_BELOW else 2)
         self._set_body_stacked(stacked)
         self._set_right_side_by_side(stacked and width >= SIDE_CARDS_ROW_FROM)
-
-    def clear_filters(self):
-        for dropdown in (
-            self.facilitators_dropdown,
-            self.progress_dropdown,
-            self.status_dropdown,
-        ):
-            dropdown.blockSignals(True)
-            dropdown.setCurrentIndex(0)
-            dropdown.blockSignals(False)
-
-        self.search.blockSignals(True)
-        self.search.clear()
-        self.search.blockSignals(False)
-
-        self.load_sample_chamas()
-
-    def load_chamas(self, rows):
-        self.onboarding_chamas_table.populate(rows)
-
-    def load_sample_chamas(self):
-        self.load_chamas(SAMPLE_CHAMAS)
-
-    def load_onboarding(self, data):
-        self.card_chart.set_data(data)
-
-    def add_activity(self, name, activity, time_text, avatar_path=None):
-        kwargs = {"avatar_path": avatar_path} if avatar_path else {}
-        row = EmployeeActivity(name, activity, time_text, **kwargs)
-        self.recent_onboarding_layout.insertWidget(
-            self.recent_onboarding_layout.count() - 1, row
-        )
-
-    def clear_activities(self):
-        while self.recent_onboarding_layout.count() > 1:
-            item = self.recent_onboarding_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-
-    def load_sample_activities(self):
-        samples = [
-            ("Joshua Mochama", "Started onboarding 'Mwangaza Women Group'", "2 hours ago"),
-            ("Joshua Mochama", "Moved 'Umoja Savings' to Review", "5 hours ago"),
-            ("Joshua Mochama", "Completed configuration for 'Tumaini Youth'", "Yesterday"),
-            ("Joshua Mochama", "Activated 'Jamii Traders'", "2 days ago"),
-        ]
-        for name, activity, when in samples:
-            self.add_activity(name, activity, when)
 
     def setStylesheet(self):
         self.setStyleSheet(f"""

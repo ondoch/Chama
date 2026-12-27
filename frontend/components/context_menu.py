@@ -9,9 +9,11 @@ class ContextMenu(QFrame):
     def __init__(self, parent=None, row_data=None):
         super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
         self.row_data = row_data
-        self.is_closed = (
-            str((row_data or {}).get("status", "")).lower() == "closed"
-        )
+        row = row_data or {}
+        self.status = str(row.get("status", "")).lower()
+        self.is_closed = self.status == "closed"
+        self.has_members = (row.get("member_count") or 0) > 0
+        self.has_officials = (row.get("officials_count") or 0) > 0
         self.initUI()
 
     def _divider(self):
@@ -34,17 +36,22 @@ class ContextMenu(QFrame):
         set_officials = QPushButton("Set officials")
         set_officials.clicked.connect(self._on_set_officials)
 
+        activate = QPushButton("Activate")
+        activate.clicked.connect(self._on_activate)
+        self._set_activate_state(activate)
+
         close_group = QPushButton("Close group")
         close_group.clicked.connect(self._on_delete)
 
         if self.is_closed:
-            for btn in (edit, add_member, set_officials, close_group):
+            for btn in (edit, add_member, set_officials, activate, close_group):
                 btn.setEnabled(False)
 
         main_layout.addWidget(edit)
         main_layout.addWidget(self._divider())
         main_layout.addWidget(add_member)
         main_layout.addWidget(set_officials)
+        main_layout.addWidget(activate)
         main_layout.addWidget(self._divider())
         main_layout.addWidget(close_group)
 
@@ -86,6 +93,19 @@ class ContextMenu(QFrame):
         self.setFixedWidth(self.MENU_WIDTH)
         self.adjustSize()
 
+    def _set_activate_state(self, button):
+        """Enabled for a suspended chama, or an onboarding one that is set up."""
+        reason = ""
+        if self.status == "active":
+            reason = "This chama is already active."
+        elif self.status == "onboarding":
+            if not self.has_members:
+                reason = "Add members first."
+            elif not self.has_officials:
+                reason = "Set officials first."
+        button.setEnabled(not reason)
+        button.setToolTip(reason)
+
     def _on_edit(self):
         self.close()
         parent = self.parent()
@@ -105,6 +125,17 @@ class ContextMenu(QFrame):
             parent.openOfficialsDialog(self.row_data)
         else:
             print("Set officials for", self.row_data)
+
+    def _on_activate(self):
+        self.close()
+        # walk up to the dashboard, which owns the API calls
+        widget = self.parent()
+        while widget is not None and not hasattr(widget, "activateChama"):
+            widget = widget.parent()
+        if widget is not None:
+            widget.activateChama(self.row_data)
+        else:
+            print("No activateChama handler for", self.row_data)
 
     def _on_delete(self):
         self.close()

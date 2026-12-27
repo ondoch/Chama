@@ -9,7 +9,7 @@ from PyQt5.QtWidgets import (
     QDialog,
     QMessageBox,
 )
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QPixmap
 
 from api.api_client import ApiWorker
@@ -27,6 +27,11 @@ from components.groups_table import GroupsTable
 from components.pagination import Pagination
 from components.banner_4 import Banner4
 from modals.chama_information import ChamaInformation
+
+DEFAULT_PAGE_SIZE = 10     # used if the table cannot measure itself
+MIN_PAGE_SIZE = 5
+MAX_PAGE_SIZE = 100        # must match max_page_size on CustomPagination
+CHAMAS_PATH = "/api/chamas/"
 
 
 def format_date(iso):
@@ -120,12 +125,14 @@ class ChamaDashboard(QFrame):
     def __init__(self, api_client):
         super().__init__()
         self.api = api_client
-        self.chamas = []
+        self.page = 1
+        self.page_size = DEFAULT_PAGE_SIZE
+        self._loaded = False
+        self._request_id = 0
         self._workers = set()
         self.initUI()
         self.setStylesheet()
-        self.updateBanners()
-        self.loadChamas()
+        self.connect_signals()
 
     def initUI(self):
         main_layout = QVBoxLayout(self)
@@ -209,7 +216,6 @@ class ChamaDashboard(QFrame):
         search_widget_layout = QHBoxLayout(search_widget)
 
         self.search = SearchInput("Search...")
-        self.search.textChanged.connect(self.filterChamas)
 
         search_widget_layout.addWidget(self.search, alignment=Qt.AlignLeft)
 
@@ -223,12 +229,59 @@ class ChamaDashboard(QFrame):
         self.table.add_member_requested.connect(self.addMember)
         self.table.officials_saved.connect(lambda row: self.loadChamas())
 
-        container_widget_layout.addWidget(self.table)
+        container_widget_layout.addWidget(self.table, stretch=1)
 
-        footer = Pagination()
-        container_widget_layout.addWidget(footer, alignment=Qt.AlignBottom)
+        self.footer = Pagination(page_size=self.page_size, noun="chamas")
+        container_widget_layout.addWidget(self.footer)
 
         main_layout.addWidget(container_widget)
+
+    def connect_signals(self):
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(400)
+        self._search_timer.timeout.connect(self.reset_and_load)
+
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(250)
+        self._resize_timer.timeout.connect(self.apply_page_size)
+
+        self.search.textChanged.connect(lambda _text: self._search_timer.start())
+        self.footer.page_changed.connect(self.go_to_page)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._loaded:
+            self._loaded = True
+            QTimer.singleShot(0, lambda: self.apply_page_size(force=True))
+        else:
+            QTimer.singleShot(0, self.loadChamas)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._loaded:
+            self._resize_timer.start()
+
+    def apply_page_size(self, force=False):
+        fit = DEFAULT_PAGE_SIZE
+        if hasattr(self.table, "rows_that_fit"):
+            fit = max(MIN_PAGE_SIZE, min(MAX_PAGE_SIZE, self.table.rows_that_fit()))
+        if fit == self.page_size and not force:
+            return
+
+        first_index = (self.page - 1) * self.page_size
+        self.page_size = fit
+        self.page = first_index // fit + 1
+        self.loadChamas()
+
+    def reset_and_load(self):
+        self.page = 1
+        self.loadChamas()
+
+    def go_to_page(self, page):
+        self.page = page
+        self.loadChamas()
 
     def runWorker(self, fn, on_success, on_error=None, *args, **kwargs):
         worker = ApiWorker(fn, *args, **kwargs)
@@ -242,33 +295,56 @@ class ChamaDashboard(QFrame):
         QMessageBox.warning(self, "Error", message)
 
     def loadChamas(self):
-        self.runWorker(self.api.list_chamas, self.onChamasLoaded)
+        self._request_id += 1
+        rid = self._request_id
 
-    def onChamasLoaded(self, data):
+        params = {"page": self.page, "page_size": self.page_size}
+        search = self.search.entry.text().strip()
+        if search:
+            params["search"] = search
+
+        self.runWorker(
+            self._fetch,
+            lambda data, rid=rid: self.onChamasLoaded(rid, data),
+            lambda msg, rid=rid: self.onLoadFailed(rid, msg),
+            params,
+        )
+
+    def _fetch(self, params):
+        """Runs in the worker thread: one page of rows, then the banner totals."""
+        data = self.api.request("GET", CHAMAS_PATH, params=params)
+        try:
+            stats = self.api.chama_stats()
+        except Exception as e:
+            print(f"[DEBUG] Chama stats failed: {e}")
+            stats = None
+        return data, stats
+
+    def onChamasLoaded(self, rid, payload):
+        if rid != self._request_id:
+            return
+
+        data, stats = payload
         if isinstance(data, dict):
             results = data.get("results", [])
+            total = data.get("count", len(results))
         else:
             results = data or []
-        self.chamas = [normalize_chama(c) for c in results]
-        self.filterChamas(self.search.entry.text())
-        self.updateBanners()
+            total = len(results)
 
-    def filterChamas(self, text=""):
-        query = text.strip().lower()
+        # the last row of the last page may be gone
+        if not results and total and self.page > 1:
+            self.page = max(1, -(-total // self.page_size))
+            self.loadChamas()
+            return
 
-        if not query:
-            filtered = self.chamas
-        else:
-            filtered = [
-                c
-                for c in self.chamas
-                if query in str(c.get("name", "")).lower()
-                or query in str(c.get("description", "")).lower()
-                or query in str(c.get("registration_number", "")).lower()
-                or query in str(c.get("status", "")).lower()
-            ]
+        self.table.populate([normalize_chama(c) for c in results])
+        self.footer.set_state(self.page, total, self.page_size)
+        self.updateBanners(stats)
 
-        self.table.populate(filtered)
+    def onLoadFailed(self, rid, message):
+        if rid == self._request_id:
+            self.showError(message)
 
     def openAddChamaDialog(self):
         dialog = ChamaInformation(self)
@@ -286,9 +362,7 @@ class ChamaDashboard(QFrame):
 
     def onChamaCreated(self, data):
         self.add_chama_button.setEnabled(True)
-        self.chamas.insert(0, normalize_chama(data))
-        self.filterChamas(self.search.entry.text())
-        self.updateBanners()
+        self.reset_and_load()      # newest chamas are on page 1
 
     def onCreateFailed(self, message):
         self.add_chama_button.setEnabled(True)
@@ -307,13 +381,7 @@ class ChamaDashboard(QFrame):
         )
 
     def onChamaUpdated(self, data):
-        updated = normalize_chama(data)
-        for i, c in enumerate(self.chamas):
-            if c["public_id"] == updated["public_id"]:
-                self.chamas[i] = updated
-                break
-        self.filterChamas(self.search.entry.text())
-        self.updateBanners()
+        self.loadChamas()
 
     def changeStatus(self, row, new_status, reason=""):
         self.runWorker(
@@ -324,6 +392,13 @@ class ChamaDashboard(QFrame):
             new_status,
             reason,
         )
+
+    def activateChama(self, row):
+        answer = QMessageBox.question(
+            self, "Activate chama", f"Activate {row.get('name', 'this chama')}?"
+        )
+        if answer == QMessageBox.Yes:
+            self.changeStatus(row, "active", "Activated from desktop app")
 
     def closeChama(self, row):
         self.changeStatus(row, "closed", "Closed from desktop app")
@@ -344,20 +419,15 @@ class ChamaDashboard(QFrame):
         )
         self.loadChamas()
 
-    def updateBanners(self):
-        total_chamas = len(self.chamas)
-        active_chamas = sum(
-            1 for c in self.chamas if c.get("status") == "Active"
-        )
-        total_members = sum(c.get("member_count", 0) for c in self.chamas)
-        total_officials = sum(c.get("officials_count", 0) for c in self.chamas)
-        total_pending = sum(c.get("pending_approvals", 0) for c in self.chamas)
-
-        self.banner_total_chamas.setHeader(total_chamas)
-        self.banner_total_chamas.setSubHeader2(f"{active_chamas} Active")
-        self.banner_members.setHeader(total_members)
-        self.banner_pending.setHeader(total_pending)
-        self.banner_officials.setHeader(total_officials)
+    def updateBanners(self, stats):
+        if not stats:
+            return  # keep the last good numbers
+        self.banner_total_chamas.setHeader(stats.get("total", 0))
+        self.banner_total_chamas.setSubHeader2(f"{stats.get('active', 0)} Active")
+        self.banner_members.setHeader(stats.get("members") or 0)
+        # every chama whose status is still "onboarding"
+        self.banner_pending.setHeader(stats.get("onboarding", 0))
+        self.banner_officials.setHeader(stats.get("officials", 0))
 
     def setStylesheet(self):
         self.setStyleSheet(f"""
